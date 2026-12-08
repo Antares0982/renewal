@@ -10,20 +10,20 @@ target `./hosts/<name>`.
 
 ## Features
 
-- Automatically use `nom build` when `nom --version` succeeds, letting nix-output-monitor handle the JSON log pipeline and preserve build failures; otherwise use `nix build`.
+- On NixOS, build with `nixos-rebuild build`. When `nom` is available, stream the build logs through `nom --json`. Both commands must succeed before switching. On macOS, build with `nom build` when available or `nix build` otherwise.
 - `-u, --update` — update the target host's flake lock (runs `git checkout <branch>`, `git pull`, then `nix flake update --commit-lock-file` inside `hosts/<name>`) before building.
-- `-b, --build-only` — perform `nix build` only and do not run `nixos-rebuild switch`.
+- `-b, --build-only` — stop after building and leave a `result` symlink in the configuration repository root. With `--remote`, this builds the selected host configuration locally and works while the target host is offline.
 - `--remote target_host:remote_name` — use `remote_name` as the profile name and run a remote rebuild with:
 	`nixos-rebuild switch --flake ./hosts/<remote_name>#<remote_name> --target-host <target_host> --sudo` (no `sudo` locally).
   When no colon is given, both names use the same value: `--remote gz` is equivalent to `--remote gz:gz`.
 - `--branch <branch>` — git branch to checkout before building (default: `master`).
 - `--no-pull` — skip the `git pull` step after checkout.
 
-When no flags are given the tool will:
+With no flags on NixOS, renewal runs these steps.
 
-1. run `git checkout master` and `git pull` in the `NIX_DOT_FILES` directory (or `.` if unset);
-2. run `nix build ./hosts/$HOSTNAME#nixosConfigurations.$HOSTNAME.config.system.build.toplevel --show-trace`;
-3. run `nixos-rebuild switch --flake ./hosts/$HOSTNAME#$HOSTNAME --sudo`.
+1. Check out `master` in the configuration repository and pull from its upstream when configured.
+2. Run `nixos-rebuild build --flake ./hosts/$HOSTNAME#$HOSTNAME -L --show-trace` in a temporary directory linked to the repository's `hosts/`. Its `result` holds the build in the Nix store through the switch. A previous build-only link in the repository keeps its original target.
+3. Run `nixos-rebuild switch --flake ./hosts/$HOSTNAME#$HOSTNAME --sudo`, then tag and push the configuration after a successful switch.
 
 On Linux, evaluation and building run as the current user; `nixos-rebuild`
 uses sudo only for privileged deployment steps. This requires a version of

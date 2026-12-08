@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::process::{Command, Output};
 
 fn assert_output(output: Output, success: bool, expected: &[&str]) {
@@ -14,29 +15,34 @@ fn assert_output(output: Output, success: bool, expected: &[&str]) {
     }
 }
 
+fn command_path(name: &str) -> String {
+    let output = Command::new("sh")
+        .args(["-c", "command -v \"$1\"", "sh", name])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "missing {name}");
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
 #[test]
 fn cli_regression() {
     let root = std::env::temp_dir().join(format!("renewal-test-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let bin = root.join("bin");
-    let repo = root.join("repo");
+    let repo = root.join("config repo #1");
     let trace = root.join("commands");
+    let build_output = root.join("build-output");
+    let last_build_dir = root.join("build-dir");
+    let result = repo.join("result");
     fs::create_dir(&bin).unwrap();
+    fs::create_dir(&build_output).unwrap();
     fs::create_dir_all(repo.join("hosts/example")).unwrap();
+    fs::write(repo.join(".gitignore"), "/result\n").unwrap();
     fs::write(repo.join("hosts/example/flake.nix"), "{}\n").unwrap();
-    let shell = Command::new("sh")
-        .args(["-c", "command -v sh"])
-        .output()
-        .unwrap();
-    assert!(shell.status.success());
-    let shell = String::from_utf8(shell.stdout).unwrap();
-    let git = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    assert!(git.status.success());
-    let git = String::from_utf8(git.stdout).unwrap();
-    let git = git.trim();
+    let shell = command_path("sh");
+    let git = command_path("git");
+    let git = git.as_str();
+    symlink(command_path("ln"), bin.join("ln")).unwrap();
     for args in [
         vec!["init", "-b", "master"],
         vec!["add", "."],
@@ -75,6 +81,10 @@ fn cli_regression() {
             "nix",
             r#"printf 'nix %s\n' "$*" >> "$TRACE"
 if [ "$1" = "${FAIL_NIX-}" ]; then echo nix-test-failure >&2; exit 24; fi
+if [ "$1" = build ]; then
+    for arg do [ "$arg" != --no-link ] || exit 0; done
+    ln -sfn "$BUILD_OUTPUT" result || exit 28
+fi
 if [ "$1" = eval ]; then
     [ "$2" = --impure ] && [ "$3" = --expr ] &&
     [ "$4" = 'builtins.getFlake (builtins.getEnv "RENEWAL_HOST_FLAKE")' ] &&
@@ -92,7 +102,17 @@ fi"#
         (
             "nixos-rebuild",
             r#"printf 'nixos-rebuild %s\n' "$*" >> "$TRACE"
-if [ "${FAIL_REBUILD-}" = 1 ]; then echo rebuild-test-failure >&2; exit 27; fi"#
+case "$1" in
+    build)
+        [ "$2" = --flake ] && [ -f "${3%#*}/flake.nix" ] || exit 28
+        printf '%s\n' "$PWD" > "$LAST_BUILD_DIR"
+        echo build-stdout
+        echo build-stderr >&2
+        ln -sfn "$BUILD_OUTPUT" result || exit 28 ;;
+    switch)
+        IFS= read -r build_dir < "$LAST_BUILD_DIR" && [ -L "$build_dir/result" ] || exit 29 ;;
+esac
+if [ "$1" = "${FAIL_REBUILD-}" ]; then echo rebuild-test-failure >&2; exit 27; fi"#
                 .into(),
         ),
         (
@@ -112,10 +132,13 @@ if [ "${FAIL_REBUILD-}" = 1 ]; then echo rebuild-test-failure >&2; exit 27; fi"#
             .env("NIX_DOT_FILES", &repo)
             .env("PATH", &bin)
             .env("TRACE", &trace)
+            .env("BUILD_OUTPUT", &build_output)
+            .env("LAST_BUILD_DIR", &last_build_dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("FAIL_GIT")
             .env_remove("FAIL_NIX")
+            .env_remove("FAIL_NOM")
             .env_remove("FAIL_REBUILD");
         for (key, value) in vars {
             cmd.env(key, value);
@@ -211,10 +234,25 @@ if [ "${FAIL_REBUILD-}" = 1 ]; then echo rebuild-test-failure >&2; exit 27; fi"#
         fs::remove_dir_all(broken).unwrap();
         fs::remove_dir_all(linux).unwrap();
     }
+    fs::write(&trace, "").unwrap();
     assert_output(
         run(&build, &[]),
         true,
         &["no upstream", "skipping git pull", "Done!"],
+    );
+    assert_eq!(fs::read_link(&result).unwrap(), build_output);
+    let commands = fs::read_to_string(&trace).unwrap();
+    #[cfg(target_os = "linux")]
+    let native_build = "nixos-rebuild build --flake ./hosts/example#example -L --show-trace";
+    #[cfg(target_os = "macos")]
+    let native_build = "nix build -L ./hosts/example#darwinConfigurations.example.config.system.build.toplevel --show-trace";
+    assert!(
+        commands.lines().any(|line| line == native_build),
+        "{commands}"
+    );
+    assert!(
+        !commands.contains(" switch ") && !commands.contains("git tag "),
+        "{commands}"
     );
     fs::write(repo.join("dirty"), "uncommitted").unwrap();
     assert_output(
@@ -247,17 +285,36 @@ if [ "${FAIL_REBUILD-}" = 1 ]; then echo rebuild-test-failure >&2; exit 27; fi"#
             "hosts/example",
         ],
     );
-    assert_output(
-        run(&build, &[("FAIL_NIX", "build".as_ref())]),
-        false,
-        &["failed to build configuration", "nix-test-failure", "24"],
+    #[cfg(target_os = "linux")]
+    let (fail_build, build_errors) = (
+        ("FAIL_REBUILD", "build".as_ref()),
+        [
+            "failed to build configuration",
+            "rebuild-test-failure",
+            "27",
+        ],
     );
+    #[cfg(target_os = "macos")]
+    let (fail_build, build_errors) = (
+        ("FAIL_NIX", "build".as_ref()),
+        ["failed to build configuration", "nix-test-failure", "24"],
+    );
+    assert_output(run(&build, &[fail_build]), false, &build_errors);
     let nom = bin.join("nom");
     fs::write(
         &nom,
         format!(
-            "#!{}\nif [ \"$1\" = --version ]; then echo nom-probe; exit 0; fi\nprintf 'nom %s\\n' \"$*\" >> \"$TRACE\"\nexec nix \"$@\"\n",
-            shell.trim()
+            r#"#!{shell}
+if [ "$1" = --version ]; then echo nom-probe; exit 0; fi
+printf 'nom %s\n' "$*" >> "$TRACE"
+case "$1" in
+    --json)
+        while IFS= read -r line; do printf 'nom-input %s\n' "$line"; done
+        exit "${{FAIL_NOM:-0}}" ;;
+    build) exec nix "$@" ;;
+    *) exit 28 ;;
+esac
+"#
         ),
     )
     .unwrap();
@@ -265,24 +322,74 @@ if [ "${FAIL_REBUILD-}" = 1 ]; then echo rebuild-test-failure >&2; exit 27; fi"#
     fs::write(&trace, "").unwrap();
     let output = run(&build, &[]);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("nom-probe"));
-    assert_output(output, true, &["Done!"]);
     let commands = fs::read_to_string(&trace).unwrap();
-    let nix_build = commands
-        .lines()
-        .find(|line| line.starts_with("nix build "))
-        .unwrap();
-    assert!(commands.contains(&nix_build.replacen("nix", "nom", 1)));
-    assert_output(
-        run(&build, &[("FAIL_NIX", "build".as_ref())]),
-        false,
-        &["failed to build configuration", "nix-test-failure", "24"],
+    #[cfg(target_os = "linux")]
+    let assert_temp_clean = || {
+        let path = fs::read_to_string(&last_build_dir).unwrap();
+        let path = std::path::Path::new(path.trim_end());
+        assert!(
+            !path.exists(),
+            "temporary build directory remains at {path:?}"
+        );
+    };
+    #[cfg(target_os = "linux")]
+    {
+        assert_output(
+            output,
+            true,
+            &["Done!", "nom-input build-stdout", "nom-input build-stderr"],
+        );
+        assert!(commands.contains("nom --json"), "{commands}");
+        assert!(
+            commands.contains(&format!("{native_build} --log-format internal-json -v")),
+            "{commands}"
+        );
+        fs::write(&trace, "").unwrap();
+        assert_output(
+            run(&host_args, &[("FAIL_NOM", "31".as_ref())]),
+            false,
+            &["nom --json failed", "31"],
+        );
+        assert!(!fs::read_to_string(&trace).unwrap().contains(" switch "));
+        assert_temp_clean();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_output(output, true, &["Done!"]);
+        assert!(
+            commands.contains(&native_build.replacen("nix", "nom", 1)),
+            "{commands}"
+        );
+        let switch = [&host_args[..], &["--no-tag"]].concat();
+        fs::remove_file(&result).unwrap();
+        assert_output(run(&switch, &[]), true, &[]);
+        assert!(!result.is_symlink());
+        assert!(
+            fs::read_to_string(&trace)
+                .unwrap()
+                .contains(&format!("{native_build} --no-link"))
+        );
+    }
+    fs::write(&trace, "").unwrap();
+    assert_output(run(&host_args, &[fail_build]), false, &build_errors);
+    let commands = fs::read_to_string(&trace).unwrap();
+    assert!(
+        !commands.contains(" switch ") && !commands.contains("git tag "),
+        "{commands}"
     );
+    #[cfg(target_os = "linux")]
+    assert_temp_clean();
     for mode in [0o644, 0o755] {
         fs::write(&nom, format!("#!{}\nexit 1\n", shell.trim())).unwrap();
         fs::set_permissions(&nom, fs::Permissions::from_mode(mode)).unwrap();
         fs::write(&trace, "").unwrap();
         assert_output(run(&build, &[]), true, &["Done!"]);
-        assert!(fs::read_to_string(&trace).unwrap().contains("nix build "));
+        assert!(
+            fs::read_to_string(&trace)
+                .unwrap()
+                .lines()
+                .any(|line| line == native_build)
+        );
     }
     fs::remove_file(nom).unwrap();
     #[cfg(target_os = "linux")]
@@ -320,28 +427,44 @@ if [ "${FAIL_REBUILD-}" = 1 ]; then echo rebuild-test-failure >&2; exit 27; fi"#
             true,
             &[],
         );
-        for (args, expected) in [
+        fs::remove_file(&result).unwrap();
+        for (args, name, expected) in [
             (
                 vec!["--no-tag"],
+                hostname.as_str(),
                 format!("nixos-rebuild switch --flake ./hosts/{hostname}#{hostname} --sudo"),
             ),
             (
                 vec!["--remote", "user@example:example", "--no-tag"],
+                "example",
                 "nixos-rebuild switch --flake ./hosts/example#example --target-host user@example --sudo".into(),
             ),
         ] {
             fs::write(&trace, "").unwrap();
             assert_output(run(&args, &[]), true, &[]);
             let commands = fs::read_to_string(&trace).unwrap();
-            assert!(commands.lines().any(|line| line == expected), "{commands}");
+            let mut rebuilds = commands.lines().filter(|line| line.starts_with("nixos-rebuild "));
+            let build = format!("nixos-rebuild build --flake ./hosts/{name}#{name} -L --show-trace");
+            assert_eq!(rebuilds.next(), Some(build.as_str()), "{commands}");
+            assert_eq!(rebuilds.next(), Some(expected.as_str()), "{commands}");
+            assert_eq!(rebuilds.next(), None, "{commands}");
             assert!(!commands.lines().any(|line| line.starts_with("sudo ")), "{commands}");
+            assert_temp_clean();
+            if args == ["--no-tag"] {
+                assert!(!result.is_symlink());
+                symlink(&local_host, &result).unwrap();
+            } else {
+                assert_eq!(fs::read_link(&result).unwrap(), local_host);
+            }
         }
         fs::write(&trace, "").unwrap();
         assert_output(
-            run(&[], &[("FAIL_REBUILD", "1".as_ref())]),
+            run(&[], &[("FAIL_REBUILD", "switch".as_ref())]),
             false,
             &["failed to switch local NixOS configuration", "27"],
         );
+        assert_eq!(fs::read_link(&result).unwrap(), local_host);
+        assert_temp_clean();
         let commands = fs::read_to_string(&trace).unwrap();
         assert!(
             !commands.lines().any(|line| line.starts_with("sudo ")

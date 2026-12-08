@@ -21,7 +21,7 @@ struct Cli {
     #[arg(short = 'u', long = "update")]
     update: bool,
 
-    /// Build without switching
+    /// Build without switching and keep the result link in the repository root
     #[arg(short = 'b', long = "build-only")]
     build_only: bool,
 
@@ -181,14 +181,24 @@ fn run_nixos(workdir: &Path, cli: &Cli) -> anyhow::Result<()> {
 
     println!("{}Host: {}{}", BLUE, effective_name, NORMAL);
     println!("{}Building...{}", BLUE, NORMAL);
-    do_nix_build(workdir, &effective_name, "nixosConfigurations")?;
-
+    let flake = host_flake_ref(&effective_name, &effective_name);
     if cli.build_only {
-        return Ok(());
+        return do_nixos_build(workdir, &flake);
     }
 
+    // Keep the prebuilt system rooted until switch has installed the system profile.
+    let build_dir = tempfile::Builder::new()
+        .prefix("renewal-")
+        .tempdir()
+        .context("failed to create a temporary NixOS build directory")?;
+    // Use the same relative flake ref even when the repository path contains '#'.
+    let hosts = workdir.join("hosts");
+    std::os::unix::fs::symlink(&hosts, build_dir.path().join("hosts"))
+        .with_context(|| format!("failed to link {hosts:?} into the temporary build directory"))?;
+    do_nixos_build(build_dir.path(), &flake)?;
     println!("{}Switching...{}", BLUE, NORMAL);
     do_nixos_rebuild_switch(workdir, cli.remote.as_ref(), &effective_name)?;
+    drop(build_dir);
 
     if !cli.no_tag {
         tag_and_push(workdir, &effective_name)
@@ -211,7 +221,7 @@ fn run_darwin(workdir: &Path, cli: &Cli) -> anyhow::Result<()> {
     }
 
     println!("{}Building...{}", BLUE, NORMAL);
-    do_nix_build(workdir, &hostname, "darwinConfigurations")?;
+    do_darwin_build(workdir, &hostname, cli.build_only)?;
 
     if cli.build_only {
         return Ok(());
@@ -408,18 +418,62 @@ fn do_flake_update(host_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn do_nix_build(dir: &Path, name: &str, config_attr: &str) -> anyhow::Result<()> {
-    let target = format!("./hosts/{name}#{config_attr}.{name}.config.system.build.toplevel");
-    let nom_available = Command::new("nom")
+fn nom_available(dir: &Path) -> bool {
+    Command::new("nom")
         .arg("--version")
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success());
-    let mut cmd = Command::new(if nom_available { "nom" } else { "nix" });
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn do_nixos_build(dir: &Path, flake: &str) -> anyhow::Result<()> {
+    let mut cmd = Command::new("nixos-rebuild");
+    cmd.args(["build", "--flake"])
+        .arg(flake)
+        .args(["-L", "--show-trace"]);
+    if nom_available(dir) {
+        cmd.args(["--log-format", "internal-json", "-v"]);
+        run_with_nom(cmd, dir)
+    } else {
+        run_in_dir(&mut cmd, dir)
+    }
+    .with_context(|| format!("failed to build configuration {flake:?}"))?;
+    println!("{}Done!{}", BLUE, NORMAL);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_with_nom(mut build: Command, dir: &Path) -> anyhow::Result<()> {
+    let (reader, writer) = std::io::pipe().context("failed to open the build log pipe")?;
+    build.stdout(writer.try_clone()?).stderr(writer);
+    let mut monitor = Command::new("nom")
+        .arg("--json")
+        .current_dir(dir)
+        .stdin(reader)
+        .spawn()
+        .with_context(|| format!("could not start nom --json in {dir:?}"))?;
+
+    let built = run_in_dir(&mut build, dir);
+    drop(build); // Close the parent's pipe writers so nom can read to EOF.
+    let monitored = monitor.wait();
+    built?;
+    let status = monitored.context("failed to wait for nom --json")?;
+    ensure!(status.success(), "nom --json failed in {dir:?} ({status})");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn do_darwin_build(dir: &Path, name: &str, build_only: bool) -> anyhow::Result<()> {
+    let target = format!("./hosts/{name}#darwinConfigurations.{name}.config.system.build.toplevel");
+    let mut cmd = Command::new(if nom_available(dir) { "nom" } else { "nix" });
     cmd.arg("build").arg("-L").arg(&target).arg("--show-trace");
+    if !build_only {
+        cmd.arg("--no-link");
+    }
     run_in_dir(&mut cmd, dir)
         .with_context(|| format!("failed to build configuration {target:?}"))?;
     println!("{}Done!{}", BLUE, NORMAL);
