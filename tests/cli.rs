@@ -340,8 +340,9 @@ esac
             &["Done!", "nom-input build-stdout", "nom-input build-stderr"],
         );
         assert!(commands.contains("nom --json"), "{commands}");
+        let monitored_build = format!("{native_build} --log-format internal-json");
         assert!(
-            commands.contains(&format!("{native_build} --log-format internal-json -v")),
+            commands.lines().any(|line| line == monitored_build),
             "{commands}"
         );
         fs::write(&trace, "").unwrap();

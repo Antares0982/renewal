@@ -436,7 +436,7 @@ fn do_nixos_build(dir: &Path, flake: &str) -> anyhow::Result<()> {
         .arg(flake)
         .args(["-L", "--show-trace"]);
     if nom_available(dir) {
-        cmd.args(["--log-format", "internal-json", "-v"]);
+        cmd.args(["--log-format", "internal-json"]);
         run_with_nom(cmd, dir)
     } else {
         run_in_dir(&mut cmd, dir)
